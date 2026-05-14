@@ -1,0 +1,270 @@
+// =============================================================================
+// AlkaneScan · Block Header / Time Oracle
+//
+// A pure on-chain Bitcoin block & time data oracle implemented as a native
+// Alkanes smart contract (Rust -> WASM, deployed on Bitcoin L1).
+//
+// Exposes the current block's height, timestamp, hash, full header, the
+// halving schedule, and time/height predicates to other Alkanes contracts.
+// Historical block headers can be cached on demand via the snapshot()
+// opcode and read back later.
+//
+// Source file: src/lib.rs
+// Crate type:  cdylib
+// Edition:     2021
+// =============================================================================
+
+use alkanes_runtime::{
+    declare_alkane,
+    message::MessageDispatch,
+    runtime::AlkaneResponder,
+    storage::StoragePointer,
+};
+use alkanes_support::{context::Context, response::CallResponse};
+use anyhow::{anyhow, Result};
+use bitcoin::{
+    block::Header,
+    consensus::encode::{deserialize, serialize},
+};
+use metashrew_support::index_pointer::KeyValuePointer;
+use std::sync::Arc;
+
+// -----------------------------------------------------------------------------
+// Constants — Bitcoin consensus parameters
+// -----------------------------------------------------------------------------
+
+/// Number of blocks between halvings (every 210_000 blocks, ~4 years).
+const HALVING_INTERVAL: u64 = 210_000;
+
+/// Initial block subsidy in satoshis (50 BTC at genesis).
+const INITIAL_SUBSIDY: u64 = 50 * 100_000_000;
+
+/// Maximum halvings before subsidy saturates to 0 (post-2140 AD).
+const MAX_HALVINGS: u64 = 64;
+
+// -----------------------------------------------------------------------------
+// Contract definition
+// -----------------------------------------------------------------------------
+
+#[derive(Default)]
+pub struct BlockHeaderOracle(());
+
+impl AlkaneResponder for BlockHeaderOracle {}
+
+#[derive(MessageDispatch)]
+enum BlockHeaderOracleMessage {
+    /// One-time initialiser. Must be called once after deployment.
+    #[opcode(0)]
+    Initialize,
+
+    // ---- Current block data (pure) ----
+    #[opcode(10)] #[returns(Vec<u8>)] CurrentHeight,
+    #[opcode(11)] #[returns(Vec<u8>)] CurrentTimestamp,
+    #[opcode(12)] #[returns(Vec<u8>)] CurrentBlockHash,
+    #[opcode(13)] #[returns(Vec<u8>)] CurrentHeader,
+
+    // ---- Subsidy & halving (pure) ----
+    #[opcode(20)] #[returns(Vec<u8>)] CurrentSubsidySats,
+    #[opcode(21)] #[returns(Vec<u8>)] SubsidyAtHeight { height: u128 },
+    #[opcode(22)] #[returns(Vec<u8>)] NextHalvingHeight,
+    #[opcode(23)] #[returns(Vec<u8>)] BlocksUntilHalving,
+
+    // ---- Time / height predicates (pure) ----
+    #[opcode(30)] #[returns(Vec<u8>)] IsAfterTimestamp { timestamp: u128 },
+    #[opcode(31)] #[returns(Vec<u8>)] IsAfterHeight    { height: u128 },
+
+    // ---- Historical snapshots ----
+    #[opcode(40)] #[returns(Vec<u8>)] Snapshot,
+    #[opcode(41)] #[returns(Vec<u8>)] GetHeaderAt     { height: u128 },
+    #[opcode(42)] #[returns(Vec<u8>)] GetTimestampAt  { height: u128 },
+    #[opcode(43)] #[returns(Vec<u8>)] TimeElapsed     { from: u128, to: u128 },
+
+    // ---- Stats ----
+    #[opcode(99)] #[returns(Vec<u8>)] SnapshotCount,
+}
+
+impl BlockHeaderOracle {
+    // -------------------------------------------------------------------------
+    // Helpers
+    // -------------------------------------------------------------------------
+
+    /// Bitcoin block subsidy in satoshis at the given height.
+    /// Saturates to 0 after MAX_HALVINGS, never panics on shift overflow.
+    fn subsidy_at(h: u64) -> u64 {
+        let halvings = h / HALVING_INTERVAL;
+        if halvings >= MAX_HALVINGS {
+            0
+        } else {
+            INITIAL_SUBSIDY >> halvings
+        }
+    }
+
+    /// Load a previously-snapshotted header from storage.
+    fn read_header(&self, height: u64) -> Result<Header> {
+        let key = format!("/header/{}", height);
+        let bytes = StoragePointer::from_keyword(&key).get();
+        if bytes.len() == 0 {
+            return Err(anyhow!(
+                "no snapshot at height {} -- call snapshot() in that block first",
+                height
+            ));
+        }
+        Ok(deserialize(&bytes)?)
+    }
+
+    /// Atomically +1 the snapshot counter.
+    fn bump_snapshot_count(&self) {
+        let mut ptr = StoragePointer::from_keyword("/snapshots");
+        let prev = ptr.get();
+        let n = if prev.len() >= 16 {
+            u128::from_le_bytes(prev[..16].try_into().unwrap())
+        } else {
+            0
+        };
+        ptr.set(Arc::new(n.saturating_add(1).to_le_bytes().to_vec()));
+    }
+
+    /// Build a reply that forwards any incoming alkanes back to the caller
+    /// and carries the given bytes as the return value.
+    fn reply(&self, bytes: Vec<u8>) -> Result<CallResponse> {
+        let mut r = CallResponse::forward(&self.context()?.incoming_alkanes);
+        r.data = bytes;
+        Ok(r)
+    }
+
+    // -------------------------------------------------------------------------
+    // Opcode 0: initialize
+    // -------------------------------------------------------------------------
+    fn initialize(&self) -> Result<CallResponse> {
+        self.observe_initialization()?;
+        Ok(CallResponse::forward(&self.context()?.incoming_alkanes))
+    }
+
+    // -------------------------------------------------------------------------
+    // Opcodes 10..13: current block data
+    // -------------------------------------------------------------------------
+    fn current_height(&self) -> Result<CallResponse> {
+        self.reply(self.height().to_le_bytes().to_vec())
+    }
+
+    fn current_timestamp(&self) -> Result<CallResponse> {
+        let t = self.block_header()?.time as u64;
+        self.reply(t.to_le_bytes().to_vec())
+    }
+
+    fn current_block_hash(&self) -> Result<CallResponse> {
+        let h = self.block_header()?.block_hash();
+        self.reply(h.as_ref().to_vec())
+    }
+
+    fn current_header(&self) -> Result<CallResponse> {
+        self.reply(serialize(&self.block_header()?))
+    }
+
+    // -------------------------------------------------------------------------
+    // Opcodes 20..23: subsidy & halving
+    // -------------------------------------------------------------------------
+    fn current_subsidy_sats(&self) -> Result<CallResponse> {
+        let s = Self::subsidy_at(self.height());
+        self.reply(s.to_le_bytes().to_vec())
+    }
+
+    fn subsidy_at_height(&self, height: u128) -> Result<CallResponse> {
+        if height > u64::MAX as u128 {
+            return Err(anyhow!("height out of range"));
+        }
+        let s = Self::subsidy_at(height as u64);
+        self.reply(s.to_le_bytes().to_vec())
+    }
+
+    fn next_halving_height(&self) -> Result<CallResponse> {
+        let h = self.height();
+        let next = ((h / HALVING_INTERVAL) + 1).saturating_mul(HALVING_INTERVAL);
+        self.reply(next.to_le_bytes().to_vec())
+    }
+
+    fn blocks_until_halving(&self) -> Result<CallResponse> {
+        let h = self.height();
+        let next = ((h / HALVING_INTERVAL) + 1).saturating_mul(HALVING_INTERVAL);
+        self.reply(next.saturating_sub(h).to_le_bytes().to_vec())
+    }
+
+    // -------------------------------------------------------------------------
+    // Opcodes 30..31: predicates
+    // -------------------------------------------------------------------------
+    fn is_after_timestamp(&self, timestamp: u128) -> Result<CallResponse> {
+        let ok: u8 = if (self.block_header()?.time as u128) >= timestamp { 1 } else { 0 };
+        self.reply(vec![ok])
+    }
+
+    fn is_after_height(&self, height: u128) -> Result<CallResponse> {
+        let ok: u8 = if (self.height() as u128) >= height { 1 } else { 0 };
+        self.reply(vec![ok])
+    }
+
+    // -------------------------------------------------------------------------
+    // Opcodes 40..43: historical snapshots
+    // -------------------------------------------------------------------------
+
+    /// Cache the current block header in storage.
+    /// Idempotent — calling twice in the same block is a no-op.
+    /// Returns the height that was snapshotted (8 bytes LE u64).
+    fn snapshot(&self) -> Result<CallResponse> {
+        let h = self.height();
+        let key = format!("/header/{}", h);
+        let mut ptr = StoragePointer::from_keyword(&key);
+
+        if ptr.get().len() == 0 {
+            ptr.set(Arc::new(serialize(&self.block_header()?)));
+            self.bump_snapshot_count();
+        }
+        self.reply(h.to_le_bytes().to_vec())
+    }
+
+    fn get_header_at(&self, height: u128) -> Result<CallResponse> {
+        if height > u64::MAX as u128 {
+            return Err(anyhow!("height out of range"));
+        }
+        let header = self.read_header(height as u64)?;
+        self.reply(serialize(&header))
+    }
+
+    fn get_timestamp_at(&self, height: u128) -> Result<CallResponse> {
+        if height > u64::MAX as u128 {
+            return Err(anyhow!("height out of range"));
+        }
+        let t = self.read_header(height as u64)?.time as u64;
+        self.reply(t.to_le_bytes().to_vec())
+    }
+
+    fn time_elapsed(&self, from: u128, to: u128) -> Result<CallResponse> {
+        if from > u64::MAX as u128 || to > u64::MAX as u128 {
+            return Err(anyhow!("height out of range"));
+        }
+        // i64 since Bitcoin block timestamps are NOT strictly monotonic per
+        // consensus rules (next block must be >  median of last 11, but may
+        // be lower than its parent). saturating_sub avoids overflow.
+        let a = self.read_header(from as u64)?.time as i64;
+        let b = self.read_header(to as u64)?.time as i64;
+        self.reply(b.saturating_sub(a).to_le_bytes().to_vec())
+    }
+
+    // -------------------------------------------------------------------------
+    // Opcode 99: stats
+    // -------------------------------------------------------------------------
+    fn snapshot_count(&self) -> Result<CallResponse> {
+        let bytes = StoragePointer::from_keyword("/snapshots").get();
+        let n = if bytes.len() >= 16 {
+            u128::from_le_bytes(bytes[..16].try_into().unwrap())
+        } else {
+            0
+        };
+        self.reply(n.to_le_bytes().to_vec())
+    }
+}
+
+declare_alkane! {
+    impl AlkaneResponder for BlockHeaderOracle {
+        type Message = BlockHeaderOracleMessage;
+    }
+}
